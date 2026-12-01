@@ -61,7 +61,8 @@ xt = XTream(
     validate_json=False,
     debug_flask=True,
     enable_flask=True,
-    flask_port=5000
+    flask_port=5000,
+    headers={'User-Agent': "VLC/3.0.21 LibVLC/3.0.21"}
     )
 
 sleep(0.5)

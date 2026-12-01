@@ -5,7 +5,7 @@ import os
 import sys
 import requests
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock, mock_open, patch
 
 import pytest
@@ -122,6 +122,35 @@ def test_channel_export_json(mock_xtream):
     exported = channel.export_json()
     assert exported["url"] == channel.url
     assert exported["logo_path"] == channel.logo_path
+
+
+def test_defensive_parsing_quirks(mock_xtream: XTream) -> None:
+    # Channel with missing/empty/null added, is_adult, category_id
+    ch = Channel(mock_xtream, "Live TV", {
+        "stream_id": 99,
+        "name": "Quirky Channel",
+        "stream_type": "live",
+        "stream_icon": None,
+        "added": "",
+        "is_adult": None,
+        "category_id": ""
+    })
+    assert ch.added == 0
+    assert ch.is_adult == 0
+
+    # Channel with unknown stream_type does not crash on missing attributes
+    unknown_ch = Channel(mock_xtream, "Live TV", {
+        "stream_id": 100,
+        "name": "Unknown",
+        "stream_type": "weird_type"
+    })
+    assert unknown_ch.raw == {}
+
+    # Serie without last_modified or series_id
+    s = Serie(mock_xtream, {"name": "Quirky Series", "cover": ""})
+    assert s.added == 0
+    assert s.series_id == 0
+    assert s.raw["added"] == "0"
 
 
 def test_group_initialization():
@@ -251,6 +280,83 @@ def test_search_stream(mock_xtream):
     json_results = mock_xtream.search_stream("Movie", return_type="JSON", stream_type=["movies"])
     assert "Movie 1" in json_results
 
+    # Invalid regex does not crash search_stream
+    assert mock_xtream.search_stream("*", return_type="LIST") == []
+    assert mock_xtream.search_stream("*", return_type="JSON") == "[]"
+
+
+def test_rest_api_search_special_characters(mock_xtream: XTream) -> None:
+    from pyxtream.rest_api import FlaskWrap
+
+    ch = Channel(mock_xtream, "Live TV", {
+        "stream_id": 50, "name": "Star*Channel", "stream_type": "live",
+        "stream_icon": "", "added": "1638316800"
+    })
+    orig_channels = mock_xtream.channels
+    mock_xtream.channels = [ch]
+    try:
+        wrap = FlaskWrap("test", mock_xtream, debug=False)
+        client = wrap.app.test_client()
+        resp = client.get('/stream_search/*')
+        assert resp.status_code == 200
+        data = json.loads(resp.data)
+        assert len(data) == 1
+        assert data[0]["name"] == "Star*Channel"
+
+        # Empty search returns all streams or all streams of a specific type
+        resp_all = client.get('/stream_search')
+        assert resp_all.status_code == 200
+        assert len(json.loads(resp_all.data)) >= 1
+
+        resp_type = client.get('/stream_search_type/channels')
+        assert resp_type.status_code == 200
+        assert any(item["name"] == "Star*Channel" for item in json.loads(resp_type.data))
+    finally:
+        mock_xtream.channels = orig_channels
+
+
+def test_search_stream_added_after(mock_xtream: XTream) -> None:
+    old_ts = 1638316800  # 2021-12-01 00:00:00 UTC
+    new_ts = 1704067200  # 2024-01-01 00:00:00 UTC
+
+    old_movie = Channel(mock_xtream, "VOD", {
+        "stream_id": 10, "name": "Old Movie", "stream_type": "movie",
+        "stream_icon": "", "added": str(old_ts), "container_extension": "mp4"
+    })
+    new_movie = Channel(mock_xtream, "VOD", {
+        "stream_id": 11, "name": "New Movie", "stream_type": "movie",
+        "stream_icon": "", "added": str(new_ts), "container_extension": "mp4"
+    })
+    new_series = Serie(mock_xtream, {
+        "name": "New Series", "series_id": 20, "last_modified": str(new_ts),
+        "cover": ""
+    })
+
+    orig_movies = mock_xtream.movies
+    orig_series = mock_xtream.series
+    mock_xtream.movies = [old_movie, new_movie]
+    mock_xtream.series = [new_series]
+
+    try:
+        # Cutoff at 2023-01-01 UTC (aware)
+        cutoff_aware = datetime(2023, 1, 1, tzinfo=timezone.utc)
+        res = mock_xtream.search_stream("New|Old", stream_type=("movies", "series"), added_after=cutoff_aware)
+        names = [item["name"] for item in res]
+        assert names == ["New Movie", "New Series"]
+
+        # Exact timestamp boundary should be excluded (strictly greater than)
+        cutoff_exact = datetime.fromtimestamp(new_ts, timezone.utc)
+        res_exact = mock_xtream.search_stream("New", stream_type=("movies",), added_after=cutoff_exact)
+        assert res_exact == []
+
+        # Naive datetime is treated as UTC
+        cutoff_naive = datetime(2023, 1, 1)
+        res_naive = mock_xtream.search_stream(".*Movie", stream_type=("movies",), added_after=cutoff_naive)
+        assert [item["name"] for item in res_naive] == ["New Movie"]
+    finally:
+        mock_xtream.movies = orig_movies
+        mock_xtream.series = orig_series
+
 
 def test_get_series_info_by_id(mock_xtream):
     series_obj = Serie(mock_xtream, {"series_id": 1, "name": "Test", "cover": "c", "last_modified": "1"})
@@ -341,6 +447,26 @@ def test_offline_mode_ignores_age(tmp_path):
     assert loaded_data == dummy_data
 
 
+def test_offline_mode_skips_network_requests(mock_xtream: XTream) -> None:
+    original_offline = mock_xtream.state["offline"]
+    mock_xtream.state["offline"] = True
+    try:
+        series_obj = Serie(mock_xtream, {"series_id": 1, "name": "Test", "cover": "c", "last_modified": "1"})
+        with patch("requests.get") as mock_get:
+            assert mock_xtream._get_request("http://api.url") is None
+            assert mock_xtream.vodInfoByID(1) is None
+            assert mock_xtream.liveEpgByStream(1) is None
+            assert mock_xtream.liveEpgByStreamAndLimit(1, 5) is None
+            assert mock_xtream.allLiveEpgByStream(1) is None
+            assert mock_xtream.allEpg() is None
+            assert mock_xtream.get_series_info_by_id(series_obj) is None
+            assert mock_xtream.download_video(2) == ""
+            assert mock_xtream._download_video_impl("http://test.com/v.mp4", "/tmp/v.mp4") is False
+            mock_get.assert_not_called()
+    finally:
+        mock_xtream.state["offline"] = original_offline
+
+
 def test_download_video_impl_resume(mock_xtream):
     url = "http://test.com/video.ts"
     filename = os.path.join(mock_xtream.cache_path, "test.ts")
@@ -363,6 +489,35 @@ def test_download_video_impl_resume(mock_xtream):
         assert mock_get.call_args[1]['headers']['Range'] == 'bytes=100-'
 
 
+def test_download_video_impl_missing_and_text_content_type(mock_xtream):
+    url = "http://test.com/video.ts"
+    filename = os.path.join(mock_xtream.cache_path, "test_ct.ts")
+
+    # Missing content-type header should still allow downloading
+    with patch('os.path.exists', return_value=False), \
+         patch('requests.get') as mock_get, \
+         patch('builtins.open', mock_open()):
+
+        mock_response = Mock()
+        mock_response.status_code = 200
+        mock_response.headers = {'content-length': '4'}
+        mock_response.iter_content.return_value = [b'data']
+        mock_get.return_value = mock_response
+
+        assert mock_xtream._download_video_impl(url, filename) is True
+
+    # Text content-type should be rejected
+    with patch('os.path.exists', return_value=False), \
+         patch('requests.get') as mock_get:
+
+        mock_response = Mock()
+        mock_response.status_code = 200
+        mock_response.headers = {'content-type': 'text/html', 'content-length': '15'}
+        mock_get.return_value = mock_response
+
+        assert mock_xtream._download_video_impl(url, filename) is False
+
+
 def test_get_request_progress(mock_xtream):
     with patch('requests.get') as mock_get, \
          patch('sys.stdout', new_callable=Mock):
@@ -378,14 +533,73 @@ def test_get_request_progress(mock_xtream):
 def test_epg_and_info_helpers(mock_xtream):
     with patch.object(mock_xtream, '_get_request', return_value={"data": "test"}):
         assert mock_xtream.vodInfoByID(1) == {"data": "test"}
+        assert json.loads(mock_xtream.vodInfoByID(1, "JSON")) == {"data": "test"}
         assert mock_xtream.liveEpgByStream(1) == {"data": "test"}
         assert mock_xtream.allEpg() == {"data": "test"}
+
+    with patch.object(mock_xtream, '_get_request', return_value=None):
+        assert mock_xtream.vodInfoByID(1, "JSON") == "{}"
+
+
+def test_rest_api_get_vod_info(mock_xtream: XTream) -> None:
+    from pyxtream.rest_api import FlaskWrap
+
+    wrap = FlaskWrap("test", mock_xtream, debug=False)
+    client = wrap.app.test_client()
+
+    sample_vod = {"info": {"plot": "A great movie", "genre": "Action"}, "movie_data": {}}
+    with patch.object(mock_xtream, '_get_request', return_value=sample_vod):
+        resp = client.get('/get_vod_info/42')
+        assert resp.status_code == 200
+        assert json.loads(resp.data) == sample_vod
+
+
+def test_rest_api_play_stream(mock_xtream: XTream) -> None:
+    from pyxtream.rest_api import FlaskWrap
+
+    live_ch = Channel(mock_xtream, "Live TV", MOCK_STREAMS[0])
+    orig_channels = mock_xtream.channels
+    mock_xtream.channels = [live_ch]
+
+    wrap = FlaskWrap("test", mock_xtream, debug=False)
+    client = wrap.app.test_client()
+
+    try:
+        # Offline mode returns 503
+        mock_xtream.state["offline"] = True
+        assert client.get(f'/play/live/{live_ch.id}').status_code == 503
+        mock_xtream.state["offline"] = False
+
+        # Missing ffmpeg returns 501
+        with patch('shutil.which', return_value=None):
+            assert client.get(f'/play/live/{live_ch.id}').status_code == 501
+
+        # Unknown stream_id returns 404
+        with patch('shutil.which', return_value='/usr/bin/ffmpeg'):
+            assert client.get('/play/live/999999').status_code == 404
+
+        # Valid stream remuxes and cleans up subprocess
+        mock_proc = Mock()
+        mock_proc.stdout.read.side_effect = [b'ftypmp42', b'']
+        mock_proc.poll.return_value = None
+        with patch('shutil.which', return_value='/usr/bin/ffmpeg'), \
+             patch('subprocess.Popen', return_value=mock_proc) as mock_popen:
+            resp = client.get(f'/play/live/{live_ch.id}')
+            assert resp.status_code == 200
+            assert resp.mimetype == 'video/mp4'
+            assert resp.data == b'ftypmp42'
+            mock_popen.assert_called_once()
+            mock_proc.terminate.assert_called_once()
+    finally:
+        mock_xtream.channels = orig_channels
+        mock_xtream.state["offline"] = False
 
 
 def test_get_state(mock_xtream):
     state = json.loads(mock_xtream.get_state())
     assert "offline" in state
     assert state["authenticated"] is True
+    assert state["exp_date"] == MOCK_AUTH_DATA["user_info"]["exp_date"]
 
 
 def test_get_last_7days(mock_xtream):

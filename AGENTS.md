@@ -22,8 +22,16 @@ This document guides an LLM or automated agent in maintaining and extending the 
 -   **Docstrings**: Use very descriptive **Google-style** docstrings. Include detailed sections for `Args`, `Returns`, and optionally `Raises` or `Notes`. This provides high-quality technical context for both humans and automated agents.
 -   **Testing**: 
     -   Unit tests reside in `test/test_pyxtream.py`.
+    -   Run unit tests with `.venv/bin/python -m pytest --cov=pyxtream test/test_pyxtream.py` (or `poetry run pytest` if `poetry` is on `PATH`).
     -   Mocks should be used for all network calls (using `patch('requests.get')`).
+    -   Test `FlaskWrap` routes in `pyxtream/rest_api.py` using `wrap.app.test_client()` rather than starting a live server.
     -   Always verify isolation when adding features that modify the internal state.
+
+## 🔒 Offline, Parsing & Security Guardrails
+-   **Respect `self.state['offline']`**: All network-facing methods (`_get_request`, `download_video`, `_download_video_impl`) must short-circuit when `self.state.get("offline")` is `True`, and callers (e.g., `get_series_info_by_id`, `vodInfoByID`) must handle `None` responses without raising.
+-   **Defensive Parsing**: Provider JSON and HTTP headers can be incomplete (`None`, `""`, or non-numeric strings for `added`, `last_modified`, `is_adult`, `category_id`, `series_id`, `name`, or missing `content-type`). Always use `.get(...)` and safe fallbacks.
+-   **Lazy-Loaded Details**: `get_vod_streams` omits `plot`, `genre`, `director`, `cast`, `duration`, and `release_date`. Fetch rich VOD/Series metadata on demand via `/get_vod_info/<vod_id>` and `/get_series/<series_id>`, and escape provider strings in `pyxtream/html/index.html`.
+-   **Secrets**: Keep tokens (including `PYPI_TOKEN`) and provider credentials in `.env` (gitignored); never commit or leave token files in the repo root.
 
 ## 📋 Task Specific Instructions
 

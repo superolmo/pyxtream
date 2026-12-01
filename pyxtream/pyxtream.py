@@ -73,8 +73,11 @@ class Channel:
             self.title = stream_name
 
             # Check if category_id key is available
-            if "category_id" in stream_info.keys():
-                self.group_id = int(stream_info["category_id"])
+            if "category_id" in stream_info and stream_info["category_id"] not in (None, ""):
+                try:
+                    self.group_id = int(stream_info["category_id"])
+                except (TypeError, ValueError):
+                    self.group_id = CATCH_ALL_CATEGORY_ID
 
             stream_extension = ""
 
@@ -91,10 +94,16 @@ class Channel:
             # Default to 0
             self.is_adult = 0
             # Check if is_adult key is available
-            if "is_adult" in stream_info.keys():
-                self.is_adult = int(stream_info["is_adult"])
+            if "is_adult" in stream_info:
+                try:
+                    self.is_adult = int(stream_info["is_adult"])
+                except (TypeError, ValueError):
+                    self.is_adult = 0
 
-            self.added = int(stream_info["added"])
+            try:
+                self.added = int(stream_info.get("added") or 0)
+            except (TypeError, ValueError):
+                self.added = 0
             self.age_days_from_added = abs(
                 datetime.fromtimestamp(self.added, timezone.utc) - self.date_now
                 ).days
@@ -197,11 +206,15 @@ class Serie:
     """Represents a TV Series collection."""
     def __init__(self, xtream: object, series_info: dict):
 
-        series_info["added"] = series_info["last_modified"]
+        series_info["added"] = series_info.get("last_modified", "0")
 
         # Raw JSON Series
         self.raw = series_info
         self.xtream = xtream
+        try:
+            self.added = int(series_info["added"])
+        except (TypeError, ValueError):
+            self.added = 0
 
         # Required by Hypnotix
         self.name = series_info["name"]
@@ -211,9 +224,13 @@ class Serie:
         self.seasons = {}
         self.episodes = {}
 
-        # Check if category_id key is available
-        if "series_id" in series_info.keys():
-            self.series_id = int(series_info["series_id"])
+        # Check if series_id key is available
+        self.series_id = 0
+        if "series_id" in series_info and series_info["series_id"] not in (None, ""):
+            try:
+                self.series_id = int(series_info["series_id"])
+            except (TypeError, ValueError):
+                self.series_id = 0
 
         # Check if plot key is available
         if "plot" in series_info.keys():
@@ -415,9 +432,16 @@ class XTream:
         """Return the current authentication and loading state as a JSON string.
 
         Returns:
-            str: A JSON string containing 'authenticated', 'loaded', and 'offline' flags.
+            str: A JSON string containing 'authenticated', 'loaded', 'offline', and optional 'exp_date'.
         """
-        return json.dumps(self.state)
+        state_data = dict(self.state)
+        exp_date = (
+            self.auth_data.get("user_info", {}).get("exp_date")
+            if isinstance(self.auth_data, dict) else None
+        )
+        if exp_date is not None:
+            state_data["exp_date"] = exp_date
+        return json.dumps(state_data)
 
     def search_stream(self, keyword: str,
                       ignore_case: bool = True,
@@ -433,7 +457,7 @@ class XTream:
             ignore_case (bool, optional): Whether to ignore case in the regex. Defaults to True.
             return_type (str, optional): The output format, either 'LIST' or 'JSON'. Defaults to "LIST".
             stream_type (list, optional): Collections to search in. Defaults to ("series", "movies", "channels").
-            added_after (datetime, optional): Filter results added after this date.
+            added_after (datetime, optional): Filter results added after this date (naive datetimes are treated as UTC).
 
         Returns:
             list: A list of matching items in the requested format (LIST or JSON string).
@@ -441,7 +465,17 @@ class XTream:
 
         search_result = []
         regex_flags = re.IGNORECASE if ignore_case else 0
-        regex = re.compile(keyword, regex_flags)
+        try:
+            regex = re.compile(keyword, regex_flags)
+        except re.error as err:
+            self.printx(f"Invalid search regex `{keyword}`: {err}")
+            return "[]" if return_type == "JSON" else []
+
+        added_after_ts = None
+        if added_after is not None:
+            if added_after.tzinfo is None:
+                added_after = added_after.replace(tzinfo=timezone.utc)
+            added_after_ts = added_after.timestamp()
 
         stream_collections = {
             "movies": self.movies,
@@ -455,12 +489,19 @@ class XTream:
                 self.printx(f"Checking {len(collection)} {stream_type_name}")
                 for stream in collection:
                     if stream.name and regex.match(stream.name) is not None:
-                        if added_after is None:
+                        if added_after_ts is None:
                             # Add all matches
                             search_result.append(stream.export_json())
                         else:
-                            # Only add if it is more recent
-                            pass
+                            stream_added = getattr(stream, "added", None)
+                            if stream_added is None and hasattr(stream, "raw"):
+                                stream_added = stream.raw.get("added")
+                            if stream_added is not None:
+                                try:
+                                    if int(stream_added) > added_after_ts:
+                                        search_result.append(stream.export_json())
+                                except (TypeError, ValueError):
+                                    pass
             else:
                 self.printx(f"`{stream_type_name}` not found in collection")
 
@@ -481,6 +522,10 @@ class XTream:
         Returns:
             str: The absolute local path to the downloaded file, or an empty string on failure.
         """
+        if self.state.get("offline"):
+            self.printx("Offline mode active: cannot download video")
+            return ""
+
         url = ""
         filename = ""
 
@@ -528,6 +573,10 @@ class XTream:
         Returns:
             bool: True if the download completed successfully, False otherwise.
         """
+        if self.state.get("offline"):
+            self.printx("Offline mode active: cannot download video")
+            return False
+
         ret_code = False
         mb_size = MB_FACTOR
         headers = self.connection_headers.copy()
@@ -556,7 +605,7 @@ class XTream:
             # If there is an answer from the remote server
             if response.status_code in (200, 206):
                 # Get content type Binary or Text
-                content_type = response.headers.get('content-type', None)
+                content_type = response.headers.get('content-type') or ""
 
                 # Calculate the full file size (existing + remaining)
                 remaining_bytes = int(response.headers.get('content-length', 0))
@@ -572,7 +621,7 @@ class XTream:
                 self.printx(f"Ready to download {total_content_size_mb:.1f} "
                             f"MB file ({total_content_size})"
                             )
-                if content_type.split('/')[0] != "text":
+                if not content_type or content_type.split('/')[0].lower() != "text":
                     with open(fullpath_filename, mode) as file:
 
                         # Grab data by block_bytes
@@ -902,8 +951,8 @@ class XTream:
                             if not schemaValidator(stream_channel, SchemaType.VOD):
                                 self.printx(stream_channel)
 
-                    # Skip if the name of the stream is empty
-                    if stream_channel["name"] == "":
+                    # Skip if the name of the stream is missing or empty
+                    if not stream_channel.get("name"):
                         skip_stream = True
                         skipped_no_name_content = skipped_no_name_content + 1
                         self._save_to_file_skipped_streams(stream_channel)
@@ -919,15 +968,19 @@ class XTream:
                     if not skip_stream:
                         # Some channels have no group,
                         # so let's add them to the catch all group
-                        if not stream_channel["category_id"]:
+                        if not stream_channel.get("category_id"):
                             stream_channel["category_id"] = str(CATCH_ALL_CATEGORY_ID)
-                        elif stream_channel["category_id"] != "1":
-                            pass
+
+                        try:
+                            cat_id = int(stream_channel["category_id"])
+                        except (TypeError, ValueError):
+                            cat_id = CATCH_ALL_CATEGORY_ID
+                            stream_channel["category_id"] = str(CATCH_ALL_CATEGORY_ID)
 
                         # Find the first occurrence of the group that the
                         # Channel or Stream is pointing to
                         the_group = next(
-                            (x for x in self.groups if x.group_id == int(stream_channel["category_id"])),
+                            (x for x in self.groups if x.group_id == cat_id),
                             None
                         )
 
@@ -963,19 +1016,19 @@ class XTream:
 
                         # Save the new channel to the local list of channels
                         if loading_stream_type == self.live_type:
-                            if new_channel.group_id == CATCH_ALL_CATEGORY_ID:
+                            if getattr(new_channel, "group_id", None) == CATCH_ALL_CATEGORY_ID:
                                 self.printx(f" - xEverythingElse Channel -> {new_channel.name} - {new_channel.stream_type}")
                             self.channels.append(new_channel)
                         elif loading_stream_type == self.vod_type:
-                            if new_channel.group_id == CATCH_ALL_CATEGORY_ID:
+                            if getattr(new_channel, "group_id", None) == CATCH_ALL_CATEGORY_ID:
                                 try:
                                     self.printx(f" - xEverythingElse Channel -> {new_channel.name} - {new_channel.stream_type}")
                                 except AttributeError as e:
                                     self.printx(f"{new_channel.raw} {e}")
                             self.movies.append(new_channel)
-                            if new_channel.age_days_from_added < MOVIES_RECENT_30_DAYS_THRESHOLD:
+                            if getattr(new_channel, "age_days_from_added", MOVIES_RECENT_30_DAYS_THRESHOLD) < MOVIES_RECENT_30_DAYS_THRESHOLD:
                                 self.movies_30days.append(new_channel)
-                            if new_channel.age_days_from_added < MOVIES_RECENT_7_DAYS_THRESHOLD:
+                            if getattr(new_channel, "age_days_from_added", MOVIES_RECENT_7_DAYS_THRESHOLD) < MOVIES_RECENT_7_DAYS_THRESHOLD:
                                 self.movies_7days.append(new_channel)
                         else:
                             self.series.append(new_series)
@@ -1032,6 +1085,8 @@ class XTream:
         """
 
         series_seasons = self._load_series_info_by_id_from_provider(get_series.series_id)
+        if not series_seasons:
+            return
 
         if series_seasons["seasons"] is None:
             series_seasons["seasons"] = [
@@ -1079,6 +1134,9 @@ class XTream:
         Returns:
             Optional[dict]: The parsed JSON response, or None on error.
         """
+        if self.state.get("offline"):
+            self.printx("Offline mode active: skipping network request")
+            return None
 
         all_data = []
         down_stats = {"bytes": 0, "kbytes": 0, "mbytes": 0, "start": 0.0, "delta_sec": 0.0}
@@ -1211,13 +1269,20 @@ class XTream:
     # from the episodes array.
 
     # GET VOD Info
-    def vodInfoByID(self, vod_id):
+    def vodInfoByID(self, vod_id, return_type: str = "DICT"):
         """Fetch VOD information by movie ID.
 
         Args:
             vod_id (int|str): The movie ID.
+            return_type (str, optional): The format, 'DICT' or 'JSON'. Defaults to "DICT".
+
+        Returns:
+            Optional[dict|str]: VOD info dictionary (or None on error), or a JSON string if return_type == "JSON".
         """
-        return self._get_request(api.get_VOD_info_URL_by_ID(vod_id, self.base_url), self.base_url)
+        data = self._get_request(api.get_VOD_info_URL_by_ID(vod_id, self.base_url))
+        if return_type == "JSON":
+            return json.dumps(data if data is not None else {}, ensure_ascii=False)
+        return data
 
     # GET short_epg for LIVE Streams (same as stalker portal,
     # prints the next X EPG that will play soon)
