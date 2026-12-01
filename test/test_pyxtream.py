@@ -286,6 +286,7 @@ def test_search_stream(mock_xtream):
 
 
 def test_rest_api_search_special_characters(mock_xtream: XTream) -> None:
+    pytest.importorskip("flask")
     from pyxtream.rest_api import FlaskWrap
 
     ch = Channel(mock_xtream, "Live TV", {
@@ -542,6 +543,7 @@ def test_epg_and_info_helpers(mock_xtream):
 
 
 def test_rest_api_get_vod_info(mock_xtream: XTream) -> None:
+    pytest.importorskip("flask")
     from pyxtream.rest_api import FlaskWrap
 
     wrap = FlaskWrap("test", mock_xtream, debug=False)
@@ -555,6 +557,7 @@ def test_rest_api_get_vod_info(mock_xtream: XTream) -> None:
 
 
 def test_rest_api_play_stream(mock_xtream: XTream) -> None:
+    pytest.importorskip("flask")
     from pyxtream.rest_api import FlaskWrap
 
     live_ch = Channel(mock_xtream, "Live TV", MOCK_STREAMS[0])
