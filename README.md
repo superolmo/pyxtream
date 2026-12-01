@@ -14,11 +14,11 @@ Originally engineered to power [Hypnotix](https://github.com/linuxmint/hypnotix)
 
 -   **🚀 Industrial Grade Ingestion**: Efficiently loads thousands of channels and groups into structured Python objects.
 -   **🔒 Full Instance Isolation**: Built for multi-provider environments. Every instance maintains its own groups, channels, and state without global side effects.
--   **📁 Smart Caching**: Integrated file-based caching with configurable TTL (Time-to-Live) to reduce provider server load and startup times.
+-   **📁 Smart Caching & Offline Fallback**: Integrated file-based caching with configurable TTL (`reload_time_sec=-1` for persistence mode) and automatic fallback to local cache when the provider is unreachable.
 -   **🛡️ Schema Validation**: Uses `jsonschema` to validate provider responses, ensuring data integrity against non-standard API implementations.
--   **🔍 Advanced Search**: Regex-powered searching across Live, VOD, and Series collections.
--   **📥 Stream Downloader**: Robust video downloading with built-in **resume support** (HTTP Range headers).
--   **🌐 REST API & Web UI**: Optional Flask-based microservice and a modern Bootstrap 5 viewer included.
+-   **🔍 Advanced Search**: Regex-powered searching across Live, VOD, and Series collections, with optional `added_after` date filtering.
+-   **📥 Stream Downloader**: Robust video downloading with built-in **resume support** (HTTP Range headers) and automatic stream type resolution.
+-   **🌐 REST API & Web UI**: Optional Flask-based microservice and Bootstrap 5 / Video.js viewer with lazy-loaded movie details, `.ts` Live TV/VOD playback (via `ffmpeg`), language filtering, and account expiration countdown.
 -   **📅 EPG Support**: Full access to XMLTV data and short-term EPG for live channels.
 
 ---
@@ -31,10 +31,10 @@ Install the core library:
 pip install pyxtream
 ```
 
-Optionally, to use the REST Api service, install also Flask via the following command or manually.
+Optionally, to use the REST API service and Web UI, install the `flask` extra (and have `ffmpeg` installed on `PATH` for `.ts` stream playback in the browser):
 
 ```shell
-pip install pyxtream[REST_API]
+pip install pyxtream[flask]
 ```
 
 
@@ -103,36 +103,39 @@ Applications using PyXtream files
 
 ## Classes:
 
-Below are the classes used in the module. They are heavily influenced by the application Hypnotix.
+Below are the domain classes exported by `pyxtream`. They are heavily influenced by the application Hypnotix.
 
-- XTream.Channels
-- XTream.Groups
-- XTream.Episode
-- XTream.Series
-- XTream.Season
+- `Channel`
+- `Group`
+- `Episode`
+- `Serie`
+- `Season`
 
-## Dictionaries (Array of dictionaries):
+## Instance Collections:
 
-xTream.groups[{},{},...]
+`xt.groups` (`list[Group]`)
 
-xTream.channels[{},{},...]
+`xt.channels` (`list[Channel]`)
 
-xTream.series[{},{},...]
+`xt.series` (`list[Serie]`)
 
-xTream.movies[{},{},...]
+`xt.movies` (`list[Channel]`)
 
 ## Functions:
 
-- xTream.authenticate()
-- xTream.load_iptv()
-- XTream.get_series_info_by_id(get_series: dict)
-- xTream.search_stream(keyword: str, ignore_case: bool = True, return_type: str = "LIST")
-- xTream.download_video(stream_id: int)
-- xTream.vodInfoByID(vod_id)
-- xTream.liveEpgByStream(stream_id)
-- xTream.liveEpgByStreamAndLimit(stream_id, limit)
-- xTream.allLiveEpgByStream(stream_id)
-- xTream.allEpg()
+- `xt.authenticate()`
+- `xt.load_iptv()`
+- `xt.get_series_info_by_id(get_series: Serie)`
+- `xt.search_stream(keyword: str, ignore_case: bool = True, return_type: str = "LIST", stream_type: list = ("series", "movies", "channels"), added_after: datetime = None)`
+- `xt.download_video(stream_id: int)`
+- `xt.get_download_progress(stream_id: int = None)`
+- `xt.get_last_7days()` / `xt.get_last_30days()`
+- `xt.get_state()`
+- `xt.vodInfoByID(vod_id, return_type: str = "DICT")`
+- `xt.liveEpgByStream(stream_id)`
+- `xt.liveEpgByStreamAndLimit(stream_id, limit)`
+- `xt.allLiveEpgByStream(stream_id)`
+- `xt.allEpg()`
 
 # Versioning
 Follows the Semantic Versioning from https://semver.org/
@@ -141,16 +144,3 @@ Follows the Semantic Versioning from https://semver.org/
 - Increment the PATCH version when you make backwards-compatible bug fixes.
 
 Detailed history of changes can be found in the [CHANGELOG.md](CHANGELOG.md) file.
-
-## Interesting content that could be used for future development
-
-So far there is no ready to use Transport Stream library for playing live stream.
-
-- This is the library to convert TS to MP4
-  - https://github.com/videojs/mux.js/
-
-- More on above, but same problem. XMLHttpRequest waits until the whole TS file is completely loaded. It does not work for live video streams
-  - https://developpaper.com/play-ts-video-directly-on-the-web/
-
-- This below will allow me to process chunks of data
-  - https://stackoverflow.com/questions/37402716/handle-xmlhttprequest-response-with-large-data
