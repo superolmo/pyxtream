@@ -132,6 +132,7 @@
                 <button class="btn btn-outline-success" type="button" id="searchString_BTN">Search</button>
                 <button class="btn btn-outline-info ms-2" type="button" id="last7days_BTN">7 Days</button>
             </div>
+            <span id="accountStatusBadge" class="badge bg-secondary ms-2 text-nowrap"></span>
         </div>
     </nav>
     <main>
@@ -522,6 +523,7 @@ function shortToLongLanguage(short) {
         case "BR": ret_value = "Brazil"; break;
         case "EN": ret_value = "English"; break;
         case "FR": ret_value = "French"; break;
+        case "France": ret_value = "French"; break;
         case "IN": ret_value = "India"; break;
         case "IT": ret_value = "Italian"; break;
         case "JP": ret_value = "Japan"; break;
@@ -594,7 +596,7 @@ function buildMovieCard(item)
             var stream_id = item.stream_id;
             var stream_icon = item.stream_icon;
             var is_adult = (item.is_adult == "1");
-            var stream_extension = item.container_extension;
+            var stream_extension = item.container_extension || (item.stream_type === "movie" ? "" : "ts");
             var stream_url = item.url;
             var stream_type = item.stream_type;
             var stream_added = convertUnixTimeToHumanReadable(item.added);
@@ -667,15 +669,23 @@ function buildMovieCard(item)
         card_front.querySelector('.open_series').setAttribute("series_id", stream_id);
     } else {
         // Populate back of movie card
+        card.setAttribute("data-stream-type", stream_type);
+        card.setAttribute("data-stream-id", stream_id);
         const card_back = card.querySelector('.back');
         if (card_back) {
             card_back.querySelector('#back_stream_title').textContent = stream_title;
+            const plotEl = card_back.querySelector('#back_stream_plot');
             if (item.plot) {
-                card_back.querySelector('#back_stream_plot').textContent = item.plot;
+                plotEl.textContent = item.plot;
+                plotEl.style.display = '';
+            } else if (stream_type === "movie") {
+                plotEl.textContent = "Flip card to load description...";
+                plotEl.style.display = '';
             } else {
-                card_back.querySelector('#back_stream_plot').style.display = 'none';
+                plotEl.style.display = 'none';
             }
             let detailsHtml = '';
+            if (stream_extension) detailsHtml += `<strong>Format:</strong> ${stream_extension.toUpperCase()}<br>`;
             if (item.genre) detailsHtml += `<strong>Genre:</strong> ${item.genre}<br>`;
             if (item.rating) detailsHtml += `<strong>Rating:</strong> ${item.rating}<br>`;
             if (item.release_date) detailsHtml += `<strong>Release Date:</strong> ${item.release_date}<br>`;
@@ -686,8 +696,11 @@ function buildMovieCard(item)
         }
 
         card_front.querySelector("#play_video_btn").style.visibility = 'visible';
-        card_front.querySelector('.play_movie').setAttribute("movie_url", stream_url);
-        card_front.querySelector('.play_movie').setAttribute("movie_extension", stream_extension);
+        const playBtn = card_front.querySelector('.play_movie');
+        playBtn.setAttribute("movie_url", stream_url);
+        playBtn.setAttribute("movie_extension", stream_extension);
+        playBtn.setAttribute("stream_id", stream_id);
+        playBtn.setAttribute("stream_type", stream_type === "movie" ? "movie" : "live");
         card_front.querySelector('.download_movie').setAttribute("movie_id", stream_id);
     }
 
@@ -714,25 +727,99 @@ function buildMovieCard(item)
 }
 
 /**
+ * Check connection/offline state and render the top-right expiration countdown or OFFLINE badge.
+ */
+let expirationCountdownInterval = null;
+
+async function updateOfflineStatus() {
+    const badge = document.getElementById('accountStatusBadge');
+    try {
+        const response = await fetch(API_BASE_URL + "/get_state");
+        const state = await response.json();
+
+        if (expirationCountdownInterval) {
+            clearInterval(expirationCountdownInterval);
+            expirationCountdownInterval = null;
+        }
+
+        if (state.offline || !state.authenticated) {
+            if (badge) {
+                badge.className = "badge bg-warning text-dark ms-2 text-nowrap";
+                badge.textContent = "OFFLINE";
+            }
+            return;
+        }
+
+        const expTs = Number(state.exp_date);
+        if (badge && state.exp_date !== undefined && state.exp_date !== null && state.exp_date !== "" && !Number.isNaN(expTs) && expTs > 0) {
+            const renderCountdown = () => {
+                const remainingSec = Math.floor(expTs - Date.now() / 1000);
+                if (remainingSec <= 0) {
+                    badge.className = "badge bg-danger ms-2 text-nowrap";
+                    badge.textContent = "Expired";
+                    if (expirationCountdownInterval) {
+                        clearInterval(expirationCountdownInterval);
+                        expirationCountdownInterval = null;
+                    }
+                    return;
+                }
+                const days = Math.floor(remainingSec / 86400);
+                const hours = Math.floor((remainingSec % 86400) / 3600);
+                const mins = Math.floor((remainingSec % 3600) / 60);
+                const secs = remainingSec % 60;
+                badge.className = "badge bg-success ms-2 text-nowrap";
+                badge.textContent = `Exp: ${days}d ${String(hours).padStart(2, '0')}h ${String(mins).padStart(2, '0')}m ${String(secs).padStart(2, '0')}s`;
+            };
+            renderCountdown();
+            expirationCountdownInterval = setInterval(renderCountdown, 1000);
+        } else if (badge) {
+            badge.className = "badge bg-success ms-2 text-nowrap";
+            badge.textContent = "Active";
+        }
+    } catch (e) {
+        console.error("Failed to check state", e);
+        if (badge) {
+            badge.className = "badge bg-warning text-dark ms-2 text-nowrap";
+            badge.textContent = "OFFLINE";
+        }
+    }
+}
+
+/**
  * Send search string to server, get the result, and prepare output in search_result element
  * @param {integer} page number
  */
 async function fetchSearchResults(search_string)
 {
-    // Exit if search string is empty
-    if (document.getElementById("searchString_INPUT").value == "")
-        return ""
+    const rawSearch = document.getElementById("searchString_INPUT").value;
+    const searchType = document.getElementById("searchStringType_INPUT").value;
 
-    url = API_BASE_URL + "/stream_search/" + document.getElementById("searchString_INPUT").value
-
-    if (document.getElementById("searchStringType_INPUT").value != "")
-    {
-        url = url + "/" + document.getElementById("searchStringType_INPUT").value
+    let url;
+    if (rawSearch === "") {
+        url = searchType !== ""
+            ? `${API_BASE_URL}/stream_search_type/${encodeURIComponent(searchType)}`
+            : `${API_BASE_URL}/stream_search`;
+    } else {
+        url = `${API_BASE_URL}/stream_search/${encodeURIComponent(rawSearch)}`;
+        if (searchType !== "") {
+            url = `${url}/${encodeURIComponent(searchType)}`;
+        }
     }
 
     isLoading = true; // Set loading flag
-    const response = await fetch(url);
-    all_streams_data = await response.json();
+    try {
+        const response = await fetch(url);
+        if (!response.ok) {
+            console.error(`Search request failed with status ${response.status}`);
+            isLoading = false;
+            return;
+        }
+        all_streams_data = await response.json();
+    } catch (err) {
+        console.error("Search request failed:", err);
+        isLoading = false;
+        return;
+    }
     isLoading = false; // Unlock so loadAndRenderNextBatch can run
     console.log(`Found ${all_streams_data.length} streams`);
 
@@ -758,13 +845,18 @@ function loadAndRenderNextBatch() {
 
     isLoading = true;
 
-    const startIndex = displayed_streams_count;
-    const endIndex = Math.min(displayed_streams_count + streamsPerLoad, all_streams_data.length);
-    const streamsToRender = all_streams_data.slice(startIndex, endIndex);
+    const matchingCards = [];
+    while (displayed_streams_count < all_streams_data.length && matchingCards.length < streamsPerLoad) {
+        const item = all_streams_data[displayed_streams_count];
+        displayed_streams_count += 1;
+        const card = buildMovieCard(item);
+        if (card) {
+            matchingCards.push(card);
+        }
+    }
 
-    if (streamsToRender.length > 0) {
-        appendCardsToDOM(streamsToRender);
-        displayed_streams_count += streamsToRender.length;
+    if (matchingCards.length > 0) {
+        appendCardsToDOM(matchingCards);
     }
 
     if (displayed_streams_count >= all_streams_data.length) {
@@ -776,17 +868,15 @@ function loadAndRenderNextBatch() {
 
 /**
  * Appends a batch of stream cards to the DOM.
- * @param {Array} streams The array of stream objects to append.
+ * @param {Array} cards The array of pre-built card DOM elements to append.
  */
-function appendCardsToDOM(streams) {
+function appendCardsToDOM(cards) {
     var searchResultsRow = document.querySelector("#search_results .row");
 
-    streams.forEach(item => {
-        const newCard = buildMovieCard(item);
+    cards.forEach(newCard => {
         if (newCard) {
             searchResultsRow.appendChild(newCard);
         }
-        return true;
     });
 
     // Attach listeners to newly added elements (avoiding duplicates)
@@ -915,9 +1005,11 @@ async function open_series_action(event) {
  */
 function play_movie_action(event) {
 
-    var movie_url = event.currentTarget.attributes.movie_url.value;
-    var movie_extension = event.currentTarget.attributes.movie_extension.value;
-    var allowed_extensions = ["mp4", "mkv"];
+    var movie_url = event.currentTarget.getAttribute("movie_url");
+    var movie_extension = (event.currentTarget.getAttribute("movie_extension") || "").toLowerCase();
+    var stream_id = event.currentTarget.getAttribute("stream_id");
+    var stream_type = event.currentTarget.getAttribute("stream_type") || "live";
+    var allowed_extensions = ["mp4", "mkv", "ts"];
 
     if (allowed_extensions.includes(movie_extension))
     {
@@ -931,13 +1023,15 @@ function play_movie_action(event) {
         myPlayer.aspectRatio('16:9');
         myPlayer.fluid(true);
         
-        if (movie_extension == "mp4") {
-            mime_type = "video/mp4";
-        }
-        else if (movie_extension == "mkv") {
+        var mime_type = "video/mp4";
+        var source_url = movie_url;
+        if (movie_extension == "mkv") {
             mime_type = "video/webm";
+        } else if (movie_extension == "ts") {
+            mime_type = "video/mp4";
+            source_url = `${API_BASE_URL}/play/${stream_type}/${stream_id}`;
         }
-        myPlayer.src({ type: mime_type, src: movie_url });
+        myPlayer.src({ type: mime_type, src: source_url });
 
         var myVideoModal = new bootstrap.Modal(document.getElementById('myModal'));
         myVideoModal.show();
@@ -949,19 +1043,95 @@ function play_movie_action(event) {
     }
 }
 
+function escapeHtml(text) {
+    const div = document.createElement('div');
+    div.textContent = String(text);
+    return div.innerHTML;
+}
+
+/**
+ * Lazy-load detailed VOD metadata into the back of a movie card
+ * @param {HTMLElement} card The card element
+ */
+async function loadVodInfoForCard(card) {
+    const streamId = card.getAttribute('data-stream-id');
+    const cardBack = card.querySelector('.back');
+    if (!streamId || !cardBack) return;
+
+    const plotEl = cardBack.querySelector('#back_stream_plot');
+    const detailsEl = cardBack.querySelector('#back_stream_details');
+    plotEl.style.display = '';
+    plotEl.innerHTML = '<span class="spinner-border spinner-border-sm me-1" role="status"></span> Loading details...';
+
+    try {
+        const response = await fetch(`${API_BASE_URL}/get_vod_info/${streamId}`);
+        if (!response.ok) {
+            plotEl.textContent = 'Details unavailable.';
+            return;
+        }
+        const data = await response.json();
+        const info = (data && data.info) ? data.info : {};
+
+        if (Object.keys(info).length === 0) {
+            plotEl.textContent = 'Details unavailable (offline or not provided).';
+            return;
+        }
+
+        card.setAttribute('data-vod-loaded', 'true');
+        const plotText = info.plot || info.description || 'No description available.';
+        plotEl.textContent = plotText;
+
+        let detailsHtml = '';
+        const releaseDate = info.releasedate || info.release_date;
+        const cast = info.cast || info.actors;
+        if (info.genre) detailsHtml += `<strong>Genre:</strong> ${escapeHtml(info.genre)}<br>`;
+        if (info.rating) detailsHtml += `<strong>Rating:</strong> ${escapeHtml(info.rating)}<br>`;
+        if (releaseDate) detailsHtml += `<strong>Release Date:</strong> ${escapeHtml(releaseDate)}<br>`;
+        if (info.duration) detailsHtml += `<strong>Duration:</strong> ${escapeHtml(info.duration)}<br>`;
+        if (info.country) detailsHtml += `<strong>Country:</strong> ${escapeHtml(info.country)}<br>`;
+        if (info.director) detailsHtml += `<strong>Director:</strong> ${escapeHtml(info.director)}<br>`;
+        if (cast) detailsHtml += `<strong>Cast:</strong> ${escapeHtml(cast)}<br>`;
+        if (info.video && info.video.width && info.video.height) {
+            const vCodec = info.video.codec_name ? ` (${escapeHtml(info.video.codec_name)})` : '';
+            detailsHtml += `<strong>Video:</strong> ${escapeHtml(info.video.width)}x${escapeHtml(info.video.height)}${vCodec}<br>`;
+        }
+        if (info.audio && info.audio.codec_name) {
+            detailsHtml += `<strong>Audio:</strong> ${escapeHtml(info.audio.codec_name)}<br>`;
+        }
+        if (info.youtube_trailer) {
+            const trailerUrl = info.youtube_trailer.startsWith('http')
+                ? info.youtube_trailer
+                : `https://www.youtube.com/watch?v=${encodeURIComponent(info.youtube_trailer)}`;
+            detailsHtml += `<a href="${escapeHtml(trailerUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-outline-danger mt-2" onclick="event.stopPropagation();"><i class="bi bi-youtube me-1"></i>Trailer</a>`;
+        }
+        if (detailsHtml) {
+            detailsEl.innerHTML = detailsHtml;
+        }
+    } catch (err) {
+        console.error('Failed to load VOD info:', err);
+        plotEl.textContent = 'Details unavailable.';
+    }
+}
+
 /**
  * Flip cards
  * @param {event} event Element event
  */
 function manage_card_events(event) {
-    node = event.target
+    let node = event.target;
     // Search for parent card
-    while(!node.classList.contains('card'))
+    while (node && !node.classList.contains('card'))
     {
         node = node.parentNode;
     }
-    // TODO: above will exit only when the card is found, not good
+    if (!node) return;
     node.classList.toggle('is-flipped');
+
+    if (node.classList.contains('is-flipped') &&
+        node.getAttribute('data-stream-type') === 'movie' &&
+        node.getAttribute('data-vod-loaded') !== 'true') {
+        loadVodInfoForCard(node);
+    }
 }
 
 function updateDropDownButtonLabel(txt)
@@ -1004,6 +1174,8 @@ document.addEventListener('DOMContentLoaded', (event) => {
     if (savedCountry) {
         updateDropDownButtonLabel(savedCountry);
     }
+
+    updateOfflineStatus();
 
     // Trigger an initial search or load some default content
     // For now, let's just load the first batch if all_streams_data is empty
